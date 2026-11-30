@@ -218,44 +218,23 @@ async function fetchSiteHtml(url, timeout = 30000, signal, { trustedOfficialDns 
 }
 
 /**
- * 从官网 player 页内嵌 JSON 取完整分集列表
- * vid_list 按下标即集数顺序（下标 i → 第 i+1 集）
+ * 从官网 detail/player 页内嵌 JSON 提取剧集身份与展示元数据（不依赖 vid_list 格式）
  */
-function parseEpisodeListHtml(html, seriesId) {
+function parseSeriesMetaHtml(html, seriesId) {
   const router = require('./catalog').readRouterData(html);
   const data = router.loaderData?.['player_(series_id)/page']
     ?? router.loaderData?.['player_(series_id)/(vid)/page']
     ?? router.loaderData?.detail_page;
   const detail = data?.seriesDetail;
-  // Read identity and episodes from the same current-player object, never recommendations.
+  // Read identity and metadata from the same current-player/detail object, never recommendations.
   if (!data || data.isSuccess === false || !/^\d{1,30}$/.test(String(detail?.series_id || '')) ||
       String(detail.series_id) !== String(seriesId) ||
       (data.series_id != null && String(data.series_id) !== String(seriesId))) {
     throw new Error('官网返回的剧集与请求不一致或缺少剧集身份');
   }
-  if (!Array.isArray(detail.vid_list)) throw new Error('官网页面未找到分集数据（vid_list）');
-  const vids = detail.vid_list.map(String);
-  if (vids.some(vid => !/^\d{1,30}$/.test(vid)) || new Set(vids).size !== vids.length) {
-    throw new Error('官网分集数据异常');
-  }
-  if (!vids.length) throw new Error('官网分集列表为空');
 
   const seriesTitle = typeof detail.series_name === 'string' ? detail.series_name : '未命名短剧';
   const cover = typeof detail.series_cover === 'string' ? detail.series_cover : '';
-  const accessible = detail.accessible_episode_cnt;
-  const webAccessibleEpisodes = accessible != null && /^\d+$/.test(String(accessible))
-    ? Math.min(Number(accessible), vids.length) : null;
-
-  const episodes = vids.map((vid, i) => ({
-    vid,
-    vid_index: i + 1,
-    title: '',
-    series_id: String(seriesId),
-    series_title: seriesTitle,
-    cover,
-    web_available: webAccessibleEpisodes === null ? null : i < webAccessibleEpisodes,
-  }));
-
   const intro = typeof detail.series_intro === 'string' ? detail.series_intro.trim() : '';
   const tags = Array.isArray(detail.tags) ? detail.tags.map(t => String(t).trim()).filter(Boolean) : [];
   const episodeLabel = typeof detail.episode_right_text === 'string' ? detail.episode_right_text.trim() : '';
@@ -276,17 +255,59 @@ function parseEpisodeListHtml(html, seriesId) {
   } : null;
 
   return {
+    data,
+    detail,
     series_id: String(seriesId),
     series_title: seriesTitle,
-    cover: cover || (episodes[0] && episodes[0].cover) || '',
-    total: episodes.length,
-    web_accessible_episodes: webAccessibleEpisodes,
-    episodes,
+    cover,
     intro,
     tags,
     episode_label: episodeLabel,
     social_info: socialInfo,
     celebrities,
+  };
+}
+
+/**
+ * 从官网 player 页内嵌 JSON 取完整分集列表
+ * vid_list 按下标即集数顺序（下标 i → 第 i+1 集）
+ */
+function parseEpisodeListHtml(html, seriesId) {
+  const meta = parseSeriesMetaHtml(html, seriesId);
+  const { detail } = meta;
+  if (!Array.isArray(detail.vid_list)) throw new Error('官网页面未找到分集数据（vid_list）');
+  const vids = detail.vid_list.map(String);
+  if (vids.some(vid => !/^\d{1,30}$/.test(vid)) || new Set(vids).size !== vids.length) {
+    throw new Error('官网分集数据异常');
+  }
+  if (!vids.length) throw new Error('官网分集列表为空');
+
+  const accessible = detail.accessible_episode_cnt;
+  const webAccessibleEpisodes = accessible != null && /^\d+$/.test(String(accessible))
+    ? Math.min(Number(accessible), vids.length) : null;
+
+  const episodes = vids.map((vid, i) => ({
+    vid,
+    vid_index: i + 1,
+    title: '',
+    series_id: String(seriesId),
+    series_title: meta.series_title,
+    cover: meta.cover,
+    web_available: webAccessibleEpisodes === null ? null : i < webAccessibleEpisodes,
+  }));
+
+  return {
+    series_id: meta.series_id,
+    series_title: meta.series_title,
+    cover: meta.cover || (episodes[0] && episodes[0].cover) || '',
+    total: episodes.length,
+    web_accessible_episodes: webAccessibleEpisodes,
+    episodes,
+    intro: meta.intro,
+    tags: meta.tags,
+    episode_label: meta.episode_label,
+    social_info: meta.social_info,
+    celebrities: meta.celebrities,
     source: 'web', // 标记来源，便于排查
   };
 }
@@ -506,26 +527,66 @@ async function fetchEpisodeListFromWeb(seriesId, deadline = 0) {
   }
 }
 
-async function fetchEpisodeListFresh(seriesId, { deadline = 0 } = {}) {
-  let webError;
-  try {
-    return await fetchEpisodeListFromWeb(seriesId, deadline);
-  } catch (error) {
-    webError = error;
-    logger.warn('HongguoNative', `官网网页分集获取未命中，回退至App备用接口: seriesId=${seriesId}, 原因: ${error.message}`);
+/**
+ * 校验剧集编号字段是否与请求 seriesId 一致。
+ * App 详情接口中的 video_data.series_id 常以 64 位 JSON 整数返回（超出 JS 安全整数范围，
+ * JSON.parse 后会丢失低位精度），需结合外层精确字符串 key / series_id_str 一并校验。
+ */
+function matchesSeriesIdField(value, expectedSid) {
+  if (value === undefined || value === null || value === '') return true;
+  const expected = String(expectedSid).trim();
+  if (typeof value === 'string') return value.trim() === expected;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return false;
+    return Number.isSafeInteger(value) ? String(value) === expected : value === Number(expected);
   }
-  const body = {
-    biz_param: DETAIL_BIZ_PARAM,
-    dr_scene: "preload",
-    series_id: seriesId,
+  return String(value).trim() === expected;
+}
+
+function parseAppTags(vd) {
+  const tags = [];
+  const pushTag = (raw) => {
+    const label = String(raw || '').trim();
+    if (label && !tags.includes(label)) tags.push(label);
   };
-  let j;
-  try {
-    j = await apiCall("/novel/player/multi_video_detail/preload/v1", body, 3, 25000, deadline);
-  } catch (e) {
-    throw new Error(`获取分集失败：官网数据源（${webError.message}），备用接口（${e.message}）`);
+  if (typeof vd?.category_schema === 'string' && vd.category_schema.trim()) {
+    try {
+      const parsed = JSON.parse(vd.category_schema);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) pushTag(item?.name || item?.tag_name || item?.title);
+      }
+    } catch (_) { /* ignore malformed category_schema */ }
   }
-  if (!j || j.code !== 0) {
+  if (Array.isArray(vd?.tags)) {
+    for (const item of vd.tags) {
+      pushTag(typeof item === 'string' ? item : item?.name || item?.tag_name || item?.title);
+    }
+  }
+  return tags;
+}
+
+function buildAppSocialInfo(vd) {
+  const hotScore = Number(vd?.hot_score);
+  const hotText = Number.isFinite(hotScore) && hotScore > 0
+    ? (hotScore >= 10000 ? `${Math.floor(hotScore / 10000)}万热度` : `${Math.round(hotScore)}热度`)
+    : '';
+  const likeCount = Number(vd?.digg_cnt) > 0 ? String(vd.digg_cnt) : '';
+  const favoriteCount = Number(vd?.followed_cnt) > 0 ? String(vd.followed_cnt) : '';
+  if (!hotText && !likeCount && !favoriteCount) return null;
+  return {
+    rating: null,
+    rating_count: '',
+    hot_text: hotText,
+    like_count: likeCount,
+    favorite_count: favoriteCount,
+  };
+}
+
+/**
+ * 解析 App 详情接口返回的完整分集列表与基础元数据
+ */
+function parseAppEpisodeList(j, seriesId) {
+  if (!j || Number(j.code) !== 0) {
     throw new Error("detail API 失败: " + JSON.stringify(j || {}).slice(0, 200));
   }
   const d = j.data || {};
@@ -536,30 +597,164 @@ async function fetchEpisodeListFresh(seriesId, { deadline = 0 } = {}) {
     throw new Error("备用接口返回的剧集与请求不一致");
   }
   const vd = d[sid]?.video_data || {};
-  if (vd.series_id && String(vd.series_id) !== sid) {
+  if (vd.series_id_str != null && String(vd.series_id_str).trim() !== '' && String(vd.series_id_str).trim() !== sid) {
     throw new Error("备用接口返回的剧集与请求不一致");
   }
-  const vl = vd.video_list || [];
-  if (vl.some(item => item?.series_id && String(item.series_id) !== sid)) {
+  if (!matchesSeriesIdField(vd.series_id, sid)) {
+    throw new Error("备用接口返回的剧集与请求不一致");
+  }
+  const vl = Array.isArray(vd.video_list) ? vd.video_list : [];
+  if (!vl.length) throw new Error('备用接口分集列表为空');
+  if (vl.some(item => item?.series_id != null && !matchesSeriesIdField(item.series_id, sid))) {
     throw new Error("备用接口返回了其他剧集的分集");
   }
-  const eps = vl.map((item) => ({
-    vid: String(item.vid),
-    vid_index: item.vid_index || 0,
-    title: item.title || '',
-    series_id: String(item.series_id || sid),
-    series_title: vd.series_title || '',
-    cover: vd.series_cover || vd.cover_url || item.cover_url || '',
-  }));
-  if (!eps.length) throw new Error('备用接口分集列表为空');
+  const intro = typeof vd.series_intro === 'string' ? vd.series_intro.trim() : '';
+  const seenVids = new Set();
+  const eps = vl.map((item, idx) => {
+    const vid = String(item?.vid ?? '').trim();
+    if (!/^\d{1,30}$/.test(vid) || seenVids.has(vid)) {
+      throw new Error('备用接口分集数据异常');
+    }
+    seenVids.add(vid);
+    const rawTitle = typeof item?.title === 'string' ? item.title.trim() : '';
+    return {
+      vid,
+      vid_index: Number(item?.vid_index) || (idx + 1),
+      title: rawTitle && rawTitle !== intro ? rawTitle : '',
+      series_id: sid,
+      series_title: vd.series_title || '',
+      cover: vd.series_cover || vd.cover_url || item?.episode_cover || item?.cover || item?.cover_url || '',
+    };
+  });
   eps.sort((a, b) => a.vid_index - b.vid_index);
   return {
-    series_id: String(sid),
+    series_id: sid,
     series_title: vd.series_title || '未命名短剧',
     cover: vd.series_cover || vd.cover_url || (eps[0] && eps[0].cover) || '',
     total: eps.length,
     episodes: eps,
+    intro,
+    tags: parseAppTags(vd),
+    episode_label: typeof vd.episode_right_text === 'string' ? vd.episode_right_text.trim() : '',
+    social_info: buildAppSocialInfo(vd),
+    celebrities: [],
+    source: 'app',
   };
+}
+
+async function fetchEpisodeListFromApp(seriesId, deadline = 0) {
+  const preloadBody = {
+    biz_param: DETAIL_BIZ_PARAM,
+    dr_scene: "preload",
+    series_id: String(seriesId),
+  };
+  let primaryError;
+  try {
+    const j = await apiCall("/novel/player/multi_video_detail/preload/v1", preloadBody, 2, 15000, deadline);
+    return parseAppEpisodeList(j, seriesId);
+  } catch (error) {
+    primaryError = error;
+    logger.warn('HongguoNative', `App 预加载分集接口未命中，尝试签名详情通道: seriesId=${seriesId}, 原因: ${error.message}`);
+  }
+
+  const remaining = deadline ? deadline - Date.now() : 12000;
+  if (remaining <= 0) throw primaryError;
+  const effectiveDeadline = Date.now() + Math.min(12000, remaining);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(12000, remaining));
+  try {
+    const appSource = require('./app-source');
+    const { getPlaybackDevice } = require('./playback-device');
+    const device = await getPlaybackDevice(appSource.requestJson, controller.signal);
+    const payload = JSON.stringify({
+      biz_param: DETAIL_BIZ_PARAM,
+      dr_scene: 'player',
+      series_id: String(seriesId),
+    });
+    const signed = appSource.playbackRequest(
+      payload,
+      device,
+      'https://reading.snssdk.com/novel/player/multi_video_detail/player/v1'
+    );
+    const resp = await appSource.requestJson(
+      signed.url,
+      { method: 'POST', headers: signed.headers, data: signed.body },
+      effectiveDeadline,
+      controller.signal
+    );
+    return parseAppEpisodeList(resp, seriesId);
+  } catch (signedError) {
+    throw new Error(`${primaryError.message}；签名详情通道：${signedError.message}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSeriesMetaFromWeb(seriesId, timeoutMs = 1800) {
+  if (!timeoutMs || timeoutMs < 200) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const html = await fetchSiteHtml(
+      `${SITE_ORIGIN}/detail?series_id=${encodeURIComponent(String(seriesId))}`,
+      timeoutMs,
+      controller.signal,
+      { trustedOfficialDns: true }
+    );
+    return parseSeriesMetaHtml(html, seriesId);
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mergeWebMeta(appData, webMeta) {
+  if (!webMeta) return appData;
+  const socialInfo = webMeta.social_info
+    ? {
+        ...appData.social_info,
+        ...webMeta.social_info,
+        hot_text: webMeta.social_info.hot_text || appData.social_info?.hot_text || '',
+        like_count: webMeta.social_info.like_count || appData.social_info?.like_count || '',
+        favorite_count: webMeta.social_info.favorite_count || appData.social_info?.favorite_count || '',
+      }
+    : appData.social_info;
+  return {
+    ...appData,
+    series_title: appData.series_title && appData.series_title !== '未命名短剧'
+      ? appData.series_title
+      : (webMeta.series_title || appData.series_title),
+    cover: appData.cover || webMeta.cover || '',
+    intro: appData.intro || webMeta.intro || '',
+    tags: webMeta.tags?.length ? webMeta.tags : appData.tags,
+    episode_label: appData.episode_label || webMeta.episode_label || '',
+    social_info: socialInfo,
+    celebrities: webMeta.celebrities?.length ? webMeta.celebrities : appData.celebrities,
+  };
+}
+
+async function fetchEpisodeListFresh(seriesId, { deadline = 0 } = {}) {
+  // 官网 vid_list 已改为前 5 集混淆串（v1_...），全集数字 vid 优先由 App 详情接口获取；
+  // 同时并行轻量拉取官网详情页补充演职员表与评分/热度信息，失败不影响播放。
+  const metaBudget = deadline ? Math.min(1800, Math.max(0, deadline - Date.now())) : 1800;
+  const webMetaPromise = fetchSeriesMetaFromWeb(seriesId, metaBudget);
+
+  let appError;
+  try {
+    const appData = await fetchEpisodeListFromApp(seriesId, deadline);
+    const webMeta = await webMetaPromise;
+    return mergeWebMeta(appData, webMeta);
+  } catch (error) {
+    appError = error;
+    logger.warn('HongguoNative', `App 分集接口获取失败，尝试回退官网数据源: seriesId=${seriesId}, 原因: ${error.message}`);
+  }
+
+  try {
+    return await fetchEpisodeListFromWeb(seriesId, deadline);
+  } catch (webError) {
+    throw new Error(`获取分集失败：App 数据源（${appError.message}），官网数据源（${webError.message}）`);
+  }
 }
 
 /**
@@ -1226,6 +1421,12 @@ module.exports = {
   resolveSeriesId,
   fetchEpisodeList,
   fetchEpisodeListFromWeb,
+  fetchEpisodeListFromApp,
+  parseEpisodeListHtml,
+  parseSeriesMetaHtml,
+  parseAppEpisodeList,
+  matchesSeriesIdField,
+  mergeWebMeta,
   fetchPlayUrlSingle,
   fetchPlayUrlFromWeb,
   deriveKey,
